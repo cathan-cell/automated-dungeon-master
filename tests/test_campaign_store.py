@@ -6,8 +6,7 @@ import pathlib
 import tempfile
 import unittest
 
-from automated_dungeon_master import campaign_models
-from automated_dungeon_master import campaign_store
+from automated_dungeon_master import campaign_models, campaign_store
 
 
 class CampaignStoreTest(unittest.TestCase):

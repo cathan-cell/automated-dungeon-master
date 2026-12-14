@@ -6,8 +6,7 @@ import pathlib
 import tempfile
 import unittest
 
-from automated_dungeon_master import campaign_store
-from automated_dungeon_master import dm_tools
+from automated_dungeon_master import campaign_store, dm_tools
 
 
 class DmToolsTest(unittest.TestCase):

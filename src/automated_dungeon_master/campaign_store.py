@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-from collections.abc import Iterator, Sequence
 import contextlib
 import datetime
 import logging
@@ -10,14 +9,14 @@ import os
 import pathlib
 import tempfile
 import threading
+from collections.abc import Iterator, Sequence
 
 try:
     import fcntl
 except ImportError:  # pragma: no cover - Windows fallback
     fcntl = None  # type: ignore[assignment]
 
-from automated_dungeon_master import campaign_models
-from automated_dungeon_master import dnd5e_rules
+from automated_dungeon_master import campaign_models, dnd5e_rules
 
 logger = logging.getLogger(__name__)
 
@@ -594,7 +593,7 @@ class CampaignStore:
         if not self.exists():
             return None
         safe_label = campaign_models.slugify_id(label)
-        stamp = datetime.datetime.now(datetime.timezone.utc).strftime(
+        stamp = datetime.datetime.now(datetime.UTC).strftime(
             "%Y%m%dT%H%M%S_%fZ"
         )
         snapshot_path = self.history_dir / f"campaign_{stamp}_{safe_label}.json"
@@ -1356,8 +1355,8 @@ class CampaignStore:
                 scored_hits.append(
                     (
                         score,
-                        f"[NPC:{npc.npc_id}] {npc.name} ({npc.role}, "
-                        f"{npc.status.value}, {npc.attitude.value})",
+                        (f"[NPC:{npc.npc_id}] {npc.name} ({npc.role}, "
+                        f"{npc.status.value}, {npc.attitude.value})"),
                     )
                 )
 
@@ -1377,8 +1376,8 @@ class CampaignStore:
                 scored_hits.append(
                     (
                         score,
-                        f"[Faction:{faction.faction_id}] {faction.name} — "
-                        f"{faction.goal}",
+                        (f"[Faction:{faction.faction_id}] {faction.name} — "
+                        f"{faction.goal}"),
                     )
                 )
 
@@ -1398,8 +1397,8 @@ class CampaignStore:
                 scored_hits.append(
                     (
                         score,
-                        f"[Location:{loc.location_id}] {loc.name} "
-                        f"({loc.location_type})",
+                        (f"[Location:{loc.location_id}] {loc.name} "
+                        f"({loc.location_type})"),
                     )
                 )
 
@@ -1419,8 +1418,8 @@ class CampaignStore:
                 scored_hits.append(
                     (
                         score,
-                        f"[Quest:{quest.quest_id}] {quest.title} "
-                        f"[{quest.status.value}]",
+                        (f"[Quest:{quest.quest_id}] {quest.title} "
+                        f"[{quest.status.value}]"),
                     )
                 )
 
@@ -1431,8 +1430,8 @@ class CampaignStore:
                 scored_hits.append(
                     (
                         score,
-                        f"[Event:S{event.session_number}] {event.title}: "
-                        f"{event.summary}",
+                        (f"[Event:S{event.session_number}] {event.title}: "
+                        f"{event.summary}"),
                     )
                 )
 

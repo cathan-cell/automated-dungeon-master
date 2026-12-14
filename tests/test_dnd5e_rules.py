@@ -4,8 +4,7 @@ from __future__ import annotations
 
 import unittest
 
-from automated_dungeon_master import campaign_models
-from automated_dungeon_master import dnd5e_rules
+from automated_dungeon_master import campaign_models, dnd5e_rules
 
 
 class Dnd5eRulesTest(unittest.TestCase):

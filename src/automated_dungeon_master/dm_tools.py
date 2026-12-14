@@ -2,13 +2,11 @@
 
 from __future__ import annotations
 
-from collections.abc import Callable, Mapping, Sequence
 import re
+from collections.abc import Callable, Mapping, Sequence
 from typing import Any
 
-from automated_dungeon_master import campaign_models
-from automated_dungeon_master import campaign_store
-from automated_dungeon_master import dnd5e_rules
+from automated_dungeon_master import campaign_models, campaign_store, dnd5e_rules
 
 _MONSTER_TOKEN_PATTERN = re.compile(
     r"^\s*([^:@]+?)(?:@cr([0-9/]+))?(?::(\d+))?\s*$",

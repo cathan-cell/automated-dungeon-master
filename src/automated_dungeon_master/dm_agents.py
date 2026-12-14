@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import asyncio
-from collections.abc import Callable, Sequence
 import dataclasses
 import datetime
 import json
@@ -13,19 +12,16 @@ import re
 import tempfile
 import textwrap
 import time
+from collections.abc import Callable, Sequence
 from typing import Any
 
-from google.adk import agents
-from google.adk import runners
-from google.adk import workflow
+from google.adk import agents, runners, workflow
 from google.adk.events import event as adk_event
 from google.adk.events import event_actions
 from google.adk.models import base_llm
 from google.genai import types
 
-from automated_dungeon_master import campaign_models
-from automated_dungeon_master import campaign_store
-from automated_dungeon_master import dm_tools
+from automated_dungeon_master import campaign_models, campaign_store, dm_tools
 
 logger = logging.getLogger(__name__)
 
@@ -855,7 +851,7 @@ class _TraceRecorder:
         self._records.append(
             {
                 "timestamp_utc": (
-                    datetime.datetime.now(datetime.timezone.utc).isoformat()
+                    datetime.datetime.now(datetime.UTC).isoformat()
                 ),
                 "elapsed_ms": elapsed_ms,
                 "workflow": self._workflow_name,
@@ -878,7 +874,7 @@ class _TraceRecorder:
         if self._traces_dir is None:
             return None
         self._traces_dir.mkdir(parents=True, exist_ok=True)
-        stamp = datetime.datetime.now(datetime.timezone.utc).strftime(
+        stamp = datetime.datetime.now(datetime.UTC).strftime(
             "%Y%m%dT%H%M%S_%fZ"
         )
         trace_path = self._traces_dir / f"{self._workflow_name}_{stamp}.jsonl"

@@ -8,9 +8,7 @@ import tempfile
 import unittest
 from unittest import mock
 
-from automated_dungeon_master import campaign_store
-from automated_dungeon_master import dm_agents
-from automated_dungeon_master import llm_factory
+from automated_dungeon_master import campaign_store, dm_agents, llm_factory
 
 
 class LlmFactoryTest(unittest.TestCase):
@@ -21,12 +19,14 @@ class LlmFactoryTest(unittest.TestCase):
         self.assertIsInstance(model, llm_factory.SyntheticDemoLlm)
 
     def test_build_model_gemini_api_validates_api_key(self):
-        with mock.patch.dict(os.environ, {}, clear=True):
-            with self.assertRaisesRegex(RuntimeError, "GOOGLE_API_KEY"):
-                llm_factory.build_model(
-                    model_name="gemini-2.5-flash",
-                    backend=llm_factory.ModelBackend.GEMINI_API,
-                )
+        with (
+            mock.patch.dict(os.environ, {}, clear=True),
+            self.assertRaisesRegex(RuntimeError, "GOOGLE_API_KEY"),
+        ):
+            llm_factory.build_model(
+                model_name="gemini-2.5-flash",
+                backend=llm_factory.ModelBackend.GEMINI_API,
+            )
 
         with mock.patch.dict(
             os.environ, {"GOOGLE_API_KEY": "synthetic-test-placeholder"}, clear=True
@@ -38,12 +38,14 @@ class LlmFactoryTest(unittest.TestCase):
         self.assertEqual("gemini-2.5-flash", model)
 
     def test_build_model_vertex_ai_validates_project_and_location(self):
-        with mock.patch.dict(os.environ, {}, clear=True):
-            with self.assertRaisesRegex(RuntimeError, "GOOGLE_CLOUD_PROJECT"):
-                llm_factory.build_model(
-                    model_name="gemini-2.5-flash",
-                    backend=llm_factory.ModelBackend.VERTEX_AI,
-                )
+        with (
+            mock.patch.dict(os.environ, {}, clear=True),
+            self.assertRaisesRegex(RuntimeError, "GOOGLE_CLOUD_PROJECT"),
+        ):
+            llm_factory.build_model(
+                model_name="gemini-2.5-flash",
+                backend=llm_factory.ModelBackend.VERTEX_AI,
+            )
 
         with mock.patch.dict(
             os.environ,

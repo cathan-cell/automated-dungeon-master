@@ -6,10 +6,10 @@ Includes monster stat references taken from the System Reference Document 5.1
 
 from __future__ import annotations
 
-from collections.abc import Mapping, Sequence
 import math
 import random
 import re
+from collections.abc import Mapping, Sequence
 from types import MappingProxyType
 
 import pydantic
@@ -1377,7 +1377,7 @@ def evaluate_encounter(
         max_monster_cr = max(max_monster_cr, parse_cr(cr_str))
 
     mult = encounter_multiplier(total_count, len(party_levels))
-    adjusted_xp = int(round(raw_xp * mult))
+    adjusted_xp = round(raw_xp * mult)
 
     if adjusted_xp >= thresholds["deadly"]:
         difficulty = campaign_models.EncounterDifficulty.DEADLY
@@ -1520,8 +1520,8 @@ def generate_treasure_award(
             }
             valuables = [f"{_sum_dice(rng, 2, 6)}x 10 gp gemstones (quartz/agate)"]
             magic_guidance = [
-                "1-2 consumables (e.g. Potion of Healing, 1st-level Spell Scroll) "
-                "or 1 Common/Uncommon utility item."
+                ("1-2 consumables (e.g. Potion of Healing, 1st-level Spell Scroll) "
+                "or 1 Common/Uncommon utility item.")
             ]
         else:
             coins = {"sp": _sum_dice(rng, 4, 6), "gp": _sum_dice(rng, 2, 6)}
