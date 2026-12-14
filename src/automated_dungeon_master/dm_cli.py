@@ -17,7 +17,10 @@ from automated_dungeon_master import (
     dm_agents,
     dm_tools,
     dnd5e_rules,
+    hitl,
     llm_factory,
+    memory_store,
+    observability,
 )
 
 logger = logging.getLogger(__name__)
@@ -58,6 +61,9 @@ class CliOptions:
     backend: llm_factory.ModelBackend = llm_factory.ModelBackend.DEMO
     dry_run: bool = False
     verbose: bool = False
+    require_confirmation: bool = False
+    query: str = ""
+    top_k: int = 5
 
 
 def _require_campaign_dir(options: CliOptions) -> pathlib.Path:
@@ -182,19 +188,22 @@ def run_chat_repl(
     )
 
     async def _loop() -> None:
-        while True:
-            try:
-                user_text = input_fn("\nDM> ").strip()
-            except EOFError:
-                output_fn("\nEnding DM session.")
-                return
-            if not user_text:
-                continue
-            if user_text.lower() in ("exit", "quit", "/quit", "/exit"):
-                output_fn("Ending DM session.")
-                return
-            reply = await chat_session.send_async(user_text)
-            output_fn(f"\n{reply}")
+        try:
+            while True:
+                try:
+                    user_text = input_fn("\nDM> ").strip()
+                except EOFError:
+                    output_fn("\nEnding DM session.")
+                    return
+                if not user_text:
+                    continue
+                if user_text.lower() in ("exit", "quit", "/quit", "/exit"):
+                    output_fn("Ending DM session.")
+                    return
+                reply = await chat_session.send_async(user_text)
+                output_fn(f"\n{reply}")
+        finally:
+            await chat_session.close_async()
 
     asyncio.run(_loop())
 
@@ -238,6 +247,34 @@ def run_cli(
 
     campaign_dir = _require_campaign_dir(options)
     store = campaign_store.CampaignStore(campaign_dir)
+    confirm_handler = (
+        hitl.make_cli_confirmation_handler(
+            input_fn=input_fn, output_fn=output_fn
+        )
+        if options.require_confirmation
+        else None
+    )
+
+    if options.command == "search":
+        if not options.query.strip():
+            raise CliUsageError("--query is required for search.")
+        mem = memory_store.build_memory_store(campaign_dir)
+        hits = mem.semantic_search(options.query, top_k=options.top_k)
+        if not hits and store.exists():
+            mem.index_campaign_state(store.load())
+            hits = mem.semantic_search(options.query, top_k=options.top_k)
+        if not hits:
+            summary = f"No semantic memory matches for {options.query!r}."
+        else:
+            lines = [f"=== Semantic Memory Hits for {options.query!r} ==="]
+            for hit in hits:
+                lines.append(
+                    f"- [{hit.entity_type}] {hit.title} (score={hit.score:.3f}): "
+                    f"{hit.snippet}"
+                )
+            summary = "\n".join(lines)
+        output_fn(summary)
+        return summary
 
     if options.command == "init":
         state = store.create_campaign(
@@ -255,6 +292,8 @@ def run_cli(
                 _resolve_model_config(options, model_override),
                 dry_run=options.dry_run,
                 trace_callback=trace_cb,
+                confirmation_handler=confirm_handler,
+                require_confirmation=options.require_confirmation,
             )
             output_fn(result.final_output)
             output_fn(_format_workflow_footer(result))
@@ -307,6 +346,8 @@ def run_cli(
             max_revisions=options.max_revisions,
             dry_run=options.dry_run,
             trace_callback=trace_cb,
+            confirmation_handler=confirm_handler,
+            require_confirmation=options.require_confirmation,
         )
         output_fn(result.final_output)
         output_fn(_format_workflow_footer(result))
@@ -331,6 +372,8 @@ def run_cli(
             in_world_date=options.in_world_date,
             dry_run=options.dry_run,
             trace_callback=trace_cb,
+            confirmation_handler=confirm_handler,
+            require_confirmation=options.require_confirmation,
         )
         output_fn(result.final_output)
         output_fn(_format_workflow_footer(result))
@@ -341,6 +384,8 @@ def run_cli(
             store,
             _resolve_model_config(options, model_override),
             trace_callback=trace_cb,
+            confirmation_handler=confirm_handler,
+            require_confirmation=options.require_confirmation,
         )
         run_chat_repl(chat_session, input_fn=input_fn, output_fn=output_fn)
         return "Chat session ended."
@@ -380,6 +425,14 @@ def _add_model_args(parser: argparse.ArgumentParser) -> None:
         "--verbose",
         action="store_true",
         help="Stream live ADK node transitions and tool calls to stdout.",
+    )
+    parser.add_argument(
+        "--require-confirmation",
+        action="store_true",
+        help=(
+            "Prompt for human-in-the-loop [y/N] confirmation before high-stakes "
+            "Campaign Bible mutations."
+        ),
     )
 
 
@@ -477,6 +530,15 @@ def build_parser() -> argparse.ArgumentParser:
     enc_p.add_argument("--party-levels", default="")
     enc_p.add_argument("--campaign-dir", type=pathlib.Path, default=None)
 
+    # search
+    search_p = subparsers.add_parser(
+        "search",
+        help="Query the semantic vector / Vertex AI Search campaign memory store.",
+    )
+    search_p.add_argument("--campaign-dir", type=pathlib.Path, required=True)
+    search_p.add_argument("--query", required=True)
+    search_p.add_argument("--top-k", type=int, default=5)
+
     return parser
 
 
@@ -516,12 +578,15 @@ def parse_args(argv: Sequence[str] | None = None) -> CliOptions:
         backend=llm_factory.ModelBackend(backend_str),
         dry_run=getattr(args, "dry_run", False),
         verbose=getattr(args, "verbose", False),
+        require_confirmation=getattr(args, "require_confirmation", False),
+        query=getattr(args, "query", ""),
+        top_k=getattr(args, "top_k", 5),
     )
 
 
 def main(argv: Sequence[str] | None = None) -> int:
     """CLI main function returning a POSIX exit code."""
-    logging.basicConfig(level=logging.WARNING, format="%(levelname)s: %(message)s")
+    observability.configure_observability(log_level=logging.WARNING)
     try:
         options = parse_args(argv)
         run_cli(options)

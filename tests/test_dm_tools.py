@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import inspect
 import pathlib
 import tempfile
 import unittest
@@ -180,6 +181,31 @@ class DmToolsTest(unittest.TestCase):
         self.assertTrue(roll["ok"])
         self.assertGreaterEqual(roll["total"], 5)
         self.assertLessEqual(roll["total"], 15)
+
+    def test_every_exposed_tool_documents_all_parameters(self):
+        for tool_fn in self._bundle.all_tools():
+            doc = inspect.getdoc(tool_fn) or ""
+            sig = inspect.signature(tool_fn)
+            params = [p for p in sig.parameters if p != "self"]
+            with self.subTest(tool=tool_fn.__name__):
+                self.assertIn("Returns:", doc)
+                if params:
+                    self.assertIn("Args:", doc)
+                for param in params:
+                    self.assertIn(f"{param}:", doc)
+
+    def test_semantic_search_memory_tool_returns_ranked_hits(self):
+        self._bundle.upsert_faction(
+            name="Iron Syndicate",
+            goal="Control the mountain toll roads and silver mines.",
+            clock_name="Toll Fortification",
+            clock_progress=2,
+            clock_max=6,
+        )
+        res = self._bundle.semantic_search_memory("mountain toll roads silver")
+        self.assertTrue(res["ok"])
+        self.assertGreaterEqual(res["hit_count"], 1)
+        self.assertEqual("faction:iron_syndicate", res["hits"][0]["doc_id"])
 
 
 if __name__ == "__main__":

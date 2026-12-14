@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "automated-dungeon-master"
-version = "0.1.0"
+version = "0.2.0"
 description = "Synthetic/toy D&D 5e (SRD 5.1) multi-agent Dungeon Master demo built with Google ADK."
 readme = "README.md"
 license = { text = "Apache-2.0" }
@@ -12,11 +12,18 @@ requires-python = ">=3.11"
 dependencies = [
     "google-adk>=2.0.0",
     "google-genai>=1.0.0",
+    "opentelemetry-api>=1.25.0",
+    "opentelemetry-sdk>=1.25.0",
     "pydantic>=2.0.0",
+    "structlog>=24.1.0",
     "typing-extensions>=4.5.0",
 ]
 
 [project.optional-dependencies]
+gcp = [
+    "google-cloud-discoveryengine>=0.12.0",
+    "google-cloud-secret-manager>=2.20.0",
+]
 dev = [
     "pytest>=8.0.0",
     "ruff>=0.6.0",
@@ -24,6 +31,7 @@ dev = [
 
 [project.scripts]
 dm-cli = "automated_dungeon_master.dm_cli:main"
+dm-eval = "automated_dungeon_master.eval_runner:main"
 
 [tool.setuptools.packages.find]
 where = ["src"]

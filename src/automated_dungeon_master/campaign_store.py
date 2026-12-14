@@ -373,8 +373,15 @@ def render_campaign_brief(
     state: campaign_models.CampaignState,
     *,
     max_recent_sessions: int = 3,
+    max_brief_chars: int = 8000,
 ) -> str:
-    """Builds a compact canonical Campaign Bible snapshot for LLM prompts."""
+    """Builds a bounded Campaign Bible snapshot with sliding-window compaction.
+
+    Older sessions beyond ``max_recent_sessions`` are compacted into an
+    "Earlier Campaign Arcs Summary" section, and overall prompt size is capped
+    at ``max_brief_chars`` so agents fetch deep history via
+    ``semantic_search_memory`` or ``get_entity_dossier``.
+    """
     lines: list[str] = [
         f"# Campaign Brief: {state.title}",
         f"- **Campaign ID:** `{state.campaign_id}`",
@@ -498,6 +505,17 @@ def render_campaign_brief(
             lines.append(f"- {clue}")
 
     if state.sessions:
+        if len(state.sessions) > max_recent_sessions:
+            older = state.sessions[:-max_recent_sessions]
+            titles = ", ".join(
+                f"S{rec.session_number}: {rec.title}" for rec in older
+            )
+            lines.append("")
+            lines.append("## Earlier Campaign Arcs Summary")
+            lines.append(
+                f"- Compacted {len(older)} earlier session(s) ({titles}). "
+                "Use `semantic_search_memory` to retrieve full details."
+            )
         lines.append("")
         lines.append("## Recent Sessions")
         for record in state.sessions[-max_recent_sessions:]:
@@ -521,7 +539,15 @@ def render_campaign_brief(
                 f"- [{issue.severity.upper()} / {issue.category}] {issue.message}"
             )
 
-    return "\n".join(lines) + "\n"
+    rendered = "\n".join(lines) + "\n"
+    if max_brief_chars > 0 and len(rendered) > max_brief_chars:
+        notice = (
+            "\n... [Campaign brief compacted to fit context budget; call "
+            "`semantic_search_memory` or `get_entity_dossier` for full lore.]\n"
+        )
+        cutoff = max(0, max_brief_chars - len(notice))
+        return rendered[:cutoff].rstrip() + notice
+    return rendered
 
 
 class CampaignStore:

@@ -1,0 +1,87 @@
+{
+  "dataset_version": "1.0.0",
+  "description": "Synthetic golden evaluation dataset for Automated Dungeon Master regression testing.",
+  "cases": [
+    {
+      "id": "enc_medium_goblin_bugbear",
+      "category": "encounter_math",
+      "party_levels": [3, 3, 3, 3],
+      "monsters_spec": "goblin:4,bugbear:1",
+      "expected_difficulty": "medium",
+      "expected_adjusted_xp": 800,
+      "expected_warnings_count": 0
+    },
+    {
+      "id": "enc_deadly_solo_dragon",
+      "category": "encounter_math",
+      "party_levels": [3, 3, 3, 3],
+      "monsters_spec": "young_green_dragon:1",
+      "expected_difficulty": "deadly",
+      "expected_adjusted_xp": 3900,
+      "expected_warnings_count": 2
+    },
+    {
+      "id": "enc_hard_custom_reavers",
+      "category": "encounter_math",
+      "party_levels": [5, 5, 5, 5],
+      "monsters_spec": "tide_reaver@cr4:2",
+      "expected_difficulty": "hard",
+      "expected_adjusted_xp": 3300,
+      "expected_warnings_count": 0
+    },
+    {
+      "id": "workflow_bootstrap_continuity",
+      "category": "agent_workflow",
+      "workflow": "bootstrap",
+      "expected_zero_continuity_issues": true,
+      "expected_min_tool_calls": 5,
+      "expected_locations": ["saltmere_harbor", "sunken_beacon_shoals"],
+      "expected_factions": ["drowned_choir"]
+    },
+    {
+      "id": "workflow_prep_revision_guardrail",
+      "category": "agent_workflow",
+      "workflow": "prep_revision_loop",
+      "expected_revision_count": 1,
+      "expected_output_contains": ["Continuity Review (PASSED)", "Harbormaster Corin"]
+    },
+    {
+      "id": "workflow_recap_structured_schema",
+      "category": "agent_workflow",
+      "workflow": "recap",
+      "raw_notes": "Party secured the dock manifest while the cult ritual progressed.",
+      "expected_clock_progress": 2,
+      "expected_output_contains": ["Player-Facing Recap", "Hooks for Next Session"]
+    },
+    {
+      "id": "memory_semantic_retrieval",
+      "category": "memory",
+      "query": "abyssal beacon lighthouse ritual",
+      "expected_top_entity_type": "faction",
+      "expected_doc_id_contains": "drowned_choir"
+    },
+    {
+      "id": "hitl_high_stakes_denial",
+      "category": "hitl_guardrail",
+      "tool_name": "upsert_npc",
+      "args": {"name": "Harbormaster Corin", "status": "dead"},
+      "approve": false,
+      "expected_blocked": true
+    },
+    {
+      "id": "hitl_low_stakes_auto_allow",
+      "category": "hitl_guardrail",
+      "tool_name": "upsert_npc",
+      "args": {"name": "Harbormaster Corin", "attitude": "friendly"},
+      "approve": false,
+      "expected_blocked": false
+    },
+    {
+      "id": "pii_redaction_regression",
+      "category": "observability",
+      "input_text": "Contact dm@example.org or 555-123-4567 with key sk-synthetic1234567890abcd",
+      "must_not_contain": ["dm@example.org", "555-123-4567", "sk-synthetic1234567890abcd"],
+      "must_contain": ["[REDACTED_EMAIL]", "[REDACTED_PHONE]", "[REDACTED_API_KEY]"]
+    }
+  ]
+}

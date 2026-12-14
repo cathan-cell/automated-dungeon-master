@@ -31,3 +31,24 @@ jobs:
 
       - name: Run unit tests
         run: pytest -v
+
+      - name: Run golden evaluation suite
+        run: dm-eval --dataset evals/golden_dataset.json --min-pass-rate 1.0
+
+  terraform:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up Terraform
+        uses: hashicorp/setup-terraform@v3
+
+      - name: Check Terraform formatting
+        working-directory: infra/terraform
+        run: terraform fmt -check
+
+      - name: Validate Terraform configuration
+        working-directory: infra/terraform
+        run: |
+          terraform init -backend=false
+          terraform validate

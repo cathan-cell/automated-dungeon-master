@@ -1,4 +1,4 @@
-"""ADK multi-agent workflows, revision loops, and tracing for the Automated DM."""
+"""ADK multi-agent workflows, HITL guardrails, OTel tracing, and async memory."""
 
 from __future__ import annotations
 
@@ -6,7 +6,6 @@ import asyncio
 import dataclasses
 import datetime
 import json
-import logging
 import pathlib
 import re
 import tempfile
@@ -20,10 +19,18 @@ from google.adk.events import event as adk_event
 from google.adk.events import event_actions
 from google.adk.models import base_llm
 from google.genai import types
+from opentelemetry.sdk.trace import TracerProvider
 
-from automated_dungeon_master import campaign_models, campaign_store, dm_tools
+from automated_dungeon_master import (
+    campaign_models,
+    campaign_store,
+    dm_tools,
+    hitl,
+    memory_store,
+    observability,
+)
 
-logger = logging.getLogger(__name__)
+slog = observability.get_structured_logger(__name__)
 
 _APP_NAME = "automated_dungeon_master"
 _DEFAULT_USER_ID = "dungeon_master"
@@ -101,7 +108,8 @@ _SESSION_AUTHOR_INSTRUCTION = textwrap.dedent("""\
 
     Mandatory authoring standards:
     1. Ground every scene in the Campaign Bible's canonical NPCs, factions,
-       locations, open quests, and faction clocks. Never treat dead or missing
+       locations, open quests, and faction clocks. Use `semantic_search_memory`
+       to recall earlier session arcs if needed. Never treat dead or missing
        NPCs as freely active unless explicitly explained (e.g. undead/flashback).
     2. If you introduce any new named NPC, location, or unrevealed clue during
        prep, persist it immediately via `upsert_npc`, `upsert_location`, or
@@ -204,8 +212,8 @@ _COORDINATOR_INSTRUCTION = textwrap.dedent("""\
     author sessions, track lore continuity, and improvise at the table.
 
     Always stay grounded in the Campaign Bible: call `get_campaign_brief`,
-    `get_entity_dossier`, or `search_campaign_lore` before answering lore
-    questions.
+    `semantic_search_memory`, `get_entity_dossier`, or `search_campaign_lore`
+    before answering lore questions.
     Delegate specialized tasks to your sub-agents when appropriate:
     - `worldbuilder`: creating or expanding campaign settings, factions, NPCs,
       locations, and starter quests.
@@ -337,6 +345,8 @@ def _render_structured_recap_md(
 def _make_worldbuilder_agent(
     model: base_llm.BaseLlm | str,
     tools: dm_tools.DmToolBundle,
+    *,
+    before_tool_callback: Any | None = None,
 ) -> agents.LlmAgent:
     return agents.LlmAgent(
         name="worldbuilder",
@@ -347,6 +357,7 @@ def _make_worldbuilder_agent(
         ),
         instruction=_WORLDBUILDER_INSTRUCTION,
         tools=[*tools.lore_read_tools(), *tools.bible_write_tools()],
+        before_tool_callback=before_tool_callback,
         output_key="worldbuilder_summary",
     )
 
@@ -371,6 +382,8 @@ def _make_encounter_architect_agent(
 def _make_session_author_agent(
     model: base_llm.BaseLlm | str,
     tools: dm_tools.DmToolBundle,
+    *,
+    before_tool_callback: Any | None = None,
 ) -> agents.LlmAgent:
     return agents.LlmAgent(
         name="session_author",
@@ -381,6 +394,7 @@ def _make_session_author_agent(
         ),
         instruction=_SESSION_AUTHOR_INSTRUCTION,
         tools=[*tools.lore_read_tools(), *tools.bible_write_tools()],
+        before_tool_callback=before_tool_callback,
         output_key="session_module_md",
     )
 
@@ -404,6 +418,8 @@ def _make_continuity_reviewer_agent(
 def _make_lorekeeper_updater_agent(
     model: base_llm.BaseLlm | str,
     tools: dm_tools.DmToolBundle,
+    *,
+    before_tool_callback: Any | None = None,
 ) -> agents.LlmAgent:
     return agents.LlmAgent(
         name="lorekeeper",
@@ -414,6 +430,7 @@ def _make_lorekeeper_updater_agent(
         ),
         instruction=_LOREKEEPER_UPDATER_INSTRUCTION,
         tools=[*tools.lore_read_tools(), *tools.bible_write_tools()],
+        before_tool_callback=before_tool_callback,
         output_key="mutation_summary",
     )
 
@@ -504,11 +521,11 @@ class _CampaignWorkflowNodes:
                 )
             feedback = "\n".join(feedback_lines)
             ctx.state["revision_feedback"] = feedback
-            logger.info(
-                "Continuity gate requested revision %d/%d: %s",
-                next_count,
-                self._max_revisions,
-                verdict.blocking_issues,
+            slog.info(
+                "continuity_gate_revision_requested",
+                revision=next_count,
+                max_revisions=self._max_revisions,
+                blocking_issues=verdict.blocking_issues,
             )
             return adk_event.Event(
                 output=feedback,
@@ -613,12 +630,22 @@ class _CampaignWorkflowNodes:
 def build_campaign_bootstrap_workflow(
     store: campaign_store.CampaignStore,
     model: base_llm.BaseLlm | str | ModelConfig,
+    *,
+    confirmation_handler: hitl.ConfirmationHandler | None = None,
+    require_confirmation: bool = False,
+    memory: memory_store.CampaignMemoryStore | None = None,
 ) -> workflow.Workflow:
     """Builds the ADK Workflow for generating and persisting a Campaign Bible."""
     config = _coerce_model_config(model)
-    tools = dm_tools.DmToolBundle(store)
+    tools = dm_tools.DmToolBundle(store, memory=memory)
     nodes = _CampaignWorkflowNodes(store)
-    worldbuilder = _make_worldbuilder_agent(config.author_model, tools)
+    hitl_cb = hitl.make_hitl_before_tool_callback(
+        confirmation_handler=confirmation_handler,
+        require_confirmation=require_confirmation,
+    )
+    worldbuilder = _make_worldbuilder_agent(
+        config.author_model, tools, before_tool_callback=hitl_cb
+    )
     load_node = workflow.FunctionNode(
         name="load_campaign_context",
         func=nodes.load_campaign_context,
@@ -639,14 +666,21 @@ def build_session_prep_workflow(
     *,
     session_number: int | None = None,
     max_revisions: int = _DEFAULT_MAX_REVISIONS,
+    confirmation_handler: hitl.ConfirmationHandler | None = None,
+    require_confirmation: bool = False,
+    memory: memory_store.CampaignMemoryStore | None = None,
 ) -> workflow.Workflow:
     """Builds the multi-agent ADK Workflow for 5e session prep with review loop."""
     config = _coerce_model_config(model)
-    tools = dm_tools.DmToolBundle(store)
+    tools = dm_tools.DmToolBundle(store, memory=memory)
     nodes = _CampaignWorkflowNodes(
         store,
         session_number=session_number,
         max_revisions=max_revisions,
+    )
+    hitl_cb = hitl.make_hitl_before_tool_callback(
+        confirmation_handler=confirmation_handler,
+        require_confirmation=require_confirmation,
     )
     load_node = workflow.FunctionNode(
         name="load_campaign_context",
@@ -655,7 +689,9 @@ def build_session_prep_workflow(
     encounter_architect = _make_encounter_architect_agent(
         config.resolved_tool_model(), tools
     )
-    session_author = _make_session_author_agent(config.author_model, tools)
+    session_author = _make_session_author_agent(
+        config.author_model, tools, before_tool_callback=hitl_cb
+    )
     refresh_node = workflow.FunctionNode(
         name="refresh_brief_and_audit",
         func=nodes.refresh_brief_and_audit,
@@ -697,10 +733,13 @@ def build_recap_workflow(
     xp_awarded_per_pc: int = 0,
     loot_awarded: Sequence[str] = (),
     in_world_date: str = "",
+    confirmation_handler: hitl.ConfirmationHandler | None = None,
+    require_confirmation: bool = False,
+    memory: memory_store.CampaignMemoryStore | None = None,
 ) -> workflow.Workflow:
     """Builds the ADK Workflow for post-session mutations + structured recap."""
     config = _coerce_model_config(model)
-    tools = dm_tools.DmToolBundle(store)
+    tools = dm_tools.DmToolBundle(store, memory=memory)
     nodes = _CampaignWorkflowNodes(
         store,
         session_number=session_number,
@@ -709,11 +748,17 @@ def build_recap_workflow(
         in_world_date=in_world_date,
         raw_notes=raw_notes,
     )
+    hitl_cb = hitl.make_hitl_before_tool_callback(
+        confirmation_handler=confirmation_handler,
+        require_confirmation=require_confirmation,
+    )
     load_node = workflow.FunctionNode(
         name="load_campaign_context",
         func=nodes.load_campaign_context,
     )
-    lorekeeper = _make_lorekeeper_updater_agent(config.author_model, tools)
+    lorekeeper = _make_lorekeeper_updater_agent(
+        config.author_model, tools, before_tool_callback=hitl_cb
+    )
     refresh_node = workflow.FunctionNode(
         name="refresh_brief_and_audit",
         func=nodes.refresh_brief_and_audit,
@@ -741,10 +786,18 @@ def build_recap_workflow(
 def build_dm_coordinator_agent(
     store: campaign_store.CampaignStore,
     model: base_llm.BaseLlm | str | ModelConfig,
+    *,
+    confirmation_handler: hitl.ConfirmationHandler | None = None,
+    require_confirmation: bool = False,
+    memory: memory_store.CampaignMemoryStore | None = None,
 ) -> agents.LlmAgent:
     """Builds the interactive Head DM Coordinator with specialist sub-agents."""
     config = _coerce_model_config(model)
-    tools = dm_tools.DmToolBundle(store)
+    tools = dm_tools.DmToolBundle(store, memory=memory)
+    hitl_cb = hitl.make_hitl_before_tool_callback(
+        confirmation_handler=confirmation_handler,
+        require_confirmation=require_confirmation,
+    )
     return agents.LlmAgent(
         name="dm_coordinator",
         model=config.author_model,
@@ -754,11 +807,20 @@ def build_dm_coordinator_agent(
         ),
         instruction=_COORDINATOR_INSTRUCTION,
         tools=[*tools.lore_read_tools(), *tools.dnd5e_mechanics_tools()],
+        before_tool_callback=hitl_cb,
         sub_agents=[
-            _make_worldbuilder_agent(config.author_model, tools),
-            _make_encounter_architect_agent(config.resolved_tool_model(), tools),
-            _make_session_author_agent(config.author_model, tools),
-            _make_lorekeeper_updater_agent(config.author_model, tools),
+            _make_worldbuilder_agent(
+                config.author_model, tools, before_tool_callback=hitl_cb
+            ),
+            _make_encounter_architect_agent(
+                config.resolved_tool_model(), tools
+            ),
+            _make_session_author_agent(
+                config.author_model, tools, before_tool_callback=hitl_cb
+            ),
+            _make_lorekeeper_updater_agent(
+                config.author_model, tools, before_tool_callback=hitl_cb
+            ),
         ],
     )
 
@@ -775,7 +837,7 @@ def _extract_event_text(event: adk_event.Event) -> str:
 
 
 class _TraceRecorder:
-    """Records structured ADK workflow events to JSONL and optional callback."""
+    """Records PII-redacted ADK events to OpenTelemetry spans, structlog, and JSONL."""
 
     def __init__(
         self,
@@ -783,17 +845,19 @@ class _TraceRecorder:
         workflow_name: str,
         traces_dir: pathlib.Path | None,
         trace_callback: Callable[[str], None] | None = None,
+        tracer_provider: TracerProvider | None = None,
     ):
         self._workflow_name = workflow_name
         self._traces_dir = traces_dir
         self._trace_callback = trace_callback
+        self._tracer_provider = tracer_provider
         self._start_monotonic = time.monotonic()
         self._records: list[dict[str, Any]] = []
         self.tool_calls_count = 0
         self.total_tokens = 0
 
     def record_event(self, event: adk_event.Event) -> None:
-        """Captures tool calls, tool responses, tokens, and node metadata."""
+        """Captures PII-scrubbed tool calls, responses, tokens, and OTel spans."""
         elapsed_ms = int((time.monotonic() - self._start_monotonic) * 1000)
         node_name = event.node_info.name if event.node_info is not None else ""
         author = event.author or ""
@@ -804,17 +868,33 @@ class _TraceRecorder:
             for part in event.content.parts:
                 if part.function_call is not None:
                     self.tool_calls_count += 1
+                    safe_args = observability.redact_pii_value(
+                        part.function_call.args or {}
+                    )
                     call_entry = {
                         "name": part.function_call.name,
-                        "args": part.function_call.args or {},
+                        "args": safe_args,
                     }
                     tool_calls.append(call_entry)
+                    with observability.traced_span(
+                        f"tool.call.{part.function_call.name}",
+                        attributes={
+                            "workflow.name": self._workflow_name,
+                            "agent.node": node_name or author,
+                            "tool.name": part.function_call.name or "",
+                            "tool.args": safe_args,
+                        },
+                        tracer_provider=self._tracer_provider,
+                    ):
+                        pass
                     self._emit_line(
                         f"[{elapsed_ms}ms] {node_name or author} -> tool "
-                        f"{part.function_call.name}({part.function_call.args or {}})"
+                        f"{part.function_call.name}({safe_args})"
                     )
                 if part.function_response is not None:
-                    resp_payload = part.function_response.response or {}
+                    resp_payload = observability.redact_pii_value(
+                        part.function_response.response or {}
+                    )
                     ok_flag = resp_payload.get("ok", True)
                     tool_responses.append(
                         {
@@ -842,7 +922,9 @@ class _TraceRecorder:
                 "total_tokens": total,
             }
 
-        text_preview = _extract_event_text(event)[:160]
+        text_preview = observability.redact_pii_text(
+            _extract_event_text(event)[:160]
+        )
         if text_preview and not tool_calls and not tool_responses:
             self._emit_line(
                 f"[{elapsed_ms}ms] {node_name or author}: {text_preview}"
@@ -861,16 +943,18 @@ class _TraceRecorder:
                 "tool_responses": tool_responses,
                 "usage": token_record,
                 "text_preview": text_preview,
+                **observability.current_trace_context(),
             }
         )
 
     def _emit_line(self, line: str) -> None:
-        logger.info("%s", line)
+        safe_line = observability.redact_pii_text(line)
+        slog.info("workflow_event", workflow=self._workflow_name, detail=safe_line)
         if self._trace_callback is not None:
-            self._trace_callback(line)
+            self._trace_callback(safe_line)
 
     def flush(self) -> pathlib.Path | None:
-        """Writes recorded trace events to a JSONL file when traces_dir is set."""
+        """Writes PII-redacted trace events to a JSONL file when traces_dir is set."""
         if self._traces_dir is None:
             return None
         self._traces_dir.mkdir(parents=True, exist_ok=True)
@@ -893,52 +977,85 @@ async def _run_workflow_async(
     traces_dir: pathlib.Path | None,
     trace_callback: Callable[[str], None] | None = None,
     dry_run: bool = False,
+    tracer_provider: TracerProvider | None = None,
+    memory: memory_store.CampaignMemoryStore | None = None,
 ) -> WorkflowRunResult:
-    """Executes an ADK Workflow via public InMemoryRunner with JSONL tracing."""
+    """Executes an ADK Workflow via InMemoryRunner with OTel tracing & async memory."""
     recorder = _TraceRecorder(
         workflow_name=wf.name,
         traces_dir=traces_dir,
         trace_callback=trace_callback,
+        tracer_provider=tracer_provider,
     )
-    runner = runners.InMemoryRunner(node=wf, app_name=_APP_NAME)
-    session = await runner.session_service.create_session(
-        app_name=_APP_NAME,
-        user_id=_DEFAULT_USER_ID,
-    )
-    message = types.Content(role="user", parts=[types.Part(text=prompt)])
-    terminal_output = ""
-    last_text = ""
-    async for event in runner.run_async(
-        user_id=_DEFAULT_USER_ID,
-        session_id=session.id,
-        new_message=message,
-    ):
-        recorder.record_event(event)
-        node_info = event.node_info
-        if (
-            node_info is not None
-            and node_info.name == terminal_node_name
-            and event.output is not None
-        ):
-            terminal_output = str(event.output)
-        event_text = _extract_event_text(event)
-        if event_text:
-            last_text = event_text
+    consolidator: memory_store.AsyncMemoryConsolidator | None = None
+    if not dry_run:
+        target_memory = memory or memory_store.build_memory_store(
+            active_store.campaign_dir
+        )
+        consolidator = memory_store.AsyncMemoryConsolidator(target_memory)
 
-    final_session = await runner.session_service.get_session(
-        app_name=_APP_NAME,
-        user_id=_DEFAULT_USER_ID,
-        session_id=session.id,
-    )
-    state_dict = final_session.state if final_session is not None else {}
-    raw_paths = () if dry_run else state_dict.get("artifact_paths", [])
-    artifact_paths = tuple(pathlib.Path(item) for item in raw_paths)
-    warnings_count = int(state_dict.get("continuity_warnings", 0))
-    revision_count = int(state_dict.get("revision_count", 0))
-    state_diff = campaign_store.diff_campaign_states(
-        before_state, active_store.load()
-    )
-    trace_path = recorder.flush()
+    with observability.traced_span(
+        f"workflow.{wf.name}",
+        attributes={
+            "workflow.name": wf.name,
+            "workflow.dry_run": dry_run,
+            "campaign.id": before_state.campaign_id,
+        },
+        tracer_provider=tracer_provider,
+    ) as workflow_span:
+        runner = runners.InMemoryRunner(node=wf, app_name=_APP_NAME)
+        session = await runner.session_service.create_session(
+            app_name=_APP_NAME,
+            user_id=_DEFAULT_USER_ID,
+        )
+        message = types.Content(role="user", parts=[types.Part(text=prompt)])
+        terminal_output = ""
+        last_text = ""
+        async for event in runner.run_async(
+            user_id=_DEFAULT_USER_ID,
+            session_id=session.id,
+            new_message=message,
+        ):
+            recorder.record_event(event)
+            node_info = event.node_info
+            if (
+                node_info is not None
+                and node_info.name == terminal_node_name
+                and event.output is not None
+            ):
+                terminal_output = str(event.output)
+            event_text = _extract_event_text(event)
+            if event_text:
+                last_text = event_text
+
+        final_session = await runner.session_service.get_session(
+            app_name=_APP_NAME,
+            user_id=_DEFAULT_USER_ID,
+            session_id=session.id,
+        )
+        state_dict = final_session.state if final_session is not None else {}
+        raw_paths = () if dry_run else state_dict.get("artifact_paths", [])
+        artifact_paths = tuple(pathlib.Path(item) for item in raw_paths)
+        warnings_count = int(state_dict.get("continuity_warnings", 0))
+        revision_count = int(state_dict.get("revision_count", 0))
+        after_state = active_store.load()
+        state_diff = campaign_store.diff_campaign_states(
+            before_state, after_state
+        )
+
+        if consolidator is not None:
+            consolidator.schedule_consolidation(after_state)
+            await consolidator.close()
+
+        workflow_span.set_attribute(
+            "workflow.tool_calls_count", recorder.tool_calls_count
+        )
+        workflow_span.set_attribute("workflow.revision_count", revision_count)
+        workflow_span.set_attribute(
+            "gen_ai.usage.total_tokens", recorder.total_tokens
+        )
+        trace_path = recorder.flush()
+
     return WorkflowRunResult(
         workflow_name=wf.name,
         final_output=terminal_output or last_text,
@@ -961,6 +1078,10 @@ async def run_campaign_bootstrap_async(
     dry_run: bool = False,
     save_trace: bool = True,
     trace_callback: Callable[[str], None] | None = None,
+    confirmation_handler: hitl.ConfirmationHandler | None = None,
+    require_confirmation: bool = False,
+    tracer_provider: TracerProvider | None = None,
+    memory: memory_store.CampaignMemoryStore | None = None,
 ) -> WorkflowRunResult:
     """Runs the Campaign Bootstrap workflow asynchronously."""
     before_state = store.load()
@@ -973,7 +1094,12 @@ async def run_campaign_bootstrap_async(
     if dry_run:
         with tempfile.TemporaryDirectory() as tmp_dir:
             staged = store.clone_to_staging(tmp_dir)
-            wf = build_campaign_bootstrap_workflow(staged, model)
+            wf = build_campaign_bootstrap_workflow(
+                staged,
+                model,
+                confirmation_handler=confirmation_handler,
+                require_confirmation=require_confirmation,
+            )
             return await _run_workflow_async(
                 wf,
                 user_prompt,
@@ -983,10 +1109,17 @@ async def run_campaign_bootstrap_async(
                 traces_dir=None,
                 trace_callback=trace_callback,
                 dry_run=True,
+                tracer_provider=tracer_provider,
             )
 
     store.create_snapshot(label="pre_bootstrap")
-    wf = build_campaign_bootstrap_workflow(store, model)
+    wf = build_campaign_bootstrap_workflow(
+        store,
+        model,
+        confirmation_handler=confirmation_handler,
+        require_confirmation=require_confirmation,
+        memory=memory,
+    )
     return await _run_workflow_async(
         wf,
         user_prompt,
@@ -996,6 +1129,8 @@ async def run_campaign_bootstrap_async(
         traces_dir=store.traces_dir if save_trace else None,
         trace_callback=trace_callback,
         dry_run=False,
+        tracer_provider=tracer_provider,
+        memory=memory,
     )
 
 
@@ -1007,6 +1142,10 @@ def run_campaign_bootstrap(
     dry_run: bool = False,
     save_trace: bool = True,
     trace_callback: Callable[[str], None] | None = None,
+    confirmation_handler: hitl.ConfirmationHandler | None = None,
+    require_confirmation: bool = False,
+    tracer_provider: TracerProvider | None = None,
+    memory: memory_store.CampaignMemoryStore | None = None,
 ) -> WorkflowRunResult:
     """Synchronous wrapper for running the Campaign Bootstrap workflow."""
     return asyncio.run(
@@ -1017,6 +1156,10 @@ def run_campaign_bootstrap(
             dry_run=dry_run,
             save_trace=save_trace,
             trace_callback=trace_callback,
+            confirmation_handler=confirmation_handler,
+            require_confirmation=require_confirmation,
+            tracer_provider=tracer_provider,
+            memory=memory,
         )
     )
 
@@ -1031,6 +1174,10 @@ async def run_session_prep_async(
     dry_run: bool = False,
     save_trace: bool = True,
     trace_callback: Callable[[str], None] | None = None,
+    confirmation_handler: hitl.ConfirmationHandler | None = None,
+    require_confirmation: bool = False,
+    tracer_provider: TracerProvider | None = None,
+    memory: memory_store.CampaignMemoryStore | None = None,
 ) -> WorkflowRunResult:
     """Runs the multi-agent Session Prep workflow asynchronously."""
     before_state = store.load()
@@ -1056,6 +1203,8 @@ async def run_session_prep_async(
                 model,
                 session_number=target_session,
                 max_revisions=max_revisions,
+                confirmation_handler=confirmation_handler,
+                require_confirmation=require_confirmation,
             )
             return await _run_workflow_async(
                 wf,
@@ -1066,6 +1215,7 @@ async def run_session_prep_async(
                 traces_dir=None,
                 trace_callback=trace_callback,
                 dry_run=True,
+                tracer_provider=tracer_provider,
             )
 
     store.create_snapshot(label=f"pre_prep_s{target_session}")
@@ -1074,6 +1224,9 @@ async def run_session_prep_async(
         model,
         session_number=target_session,
         max_revisions=max_revisions,
+        confirmation_handler=confirmation_handler,
+        require_confirmation=require_confirmation,
+        memory=memory,
     )
     return await _run_workflow_async(
         wf,
@@ -1084,6 +1237,8 @@ async def run_session_prep_async(
         traces_dir=store.traces_dir if save_trace else None,
         trace_callback=trace_callback,
         dry_run=False,
+        tracer_provider=tracer_provider,
+        memory=memory,
     )
 
 
@@ -1097,6 +1252,10 @@ def run_session_prep(
     dry_run: bool = False,
     save_trace: bool = True,
     trace_callback: Callable[[str], None] | None = None,
+    confirmation_handler: hitl.ConfirmationHandler | None = None,
+    require_confirmation: bool = False,
+    tracer_provider: TracerProvider | None = None,
+    memory: memory_store.CampaignMemoryStore | None = None,
 ) -> WorkflowRunResult:
     """Synchronous wrapper for running the multi-agent Session Prep workflow."""
     return asyncio.run(
@@ -1109,6 +1268,10 @@ def run_session_prep(
             dry_run=dry_run,
             save_trace=save_trace,
             trace_callback=trace_callback,
+            confirmation_handler=confirmation_handler,
+            require_confirmation=require_confirmation,
+            tracer_provider=tracer_provider,
+            memory=memory,
         )
     )
 
@@ -1125,6 +1288,10 @@ async def run_session_recap_async(
     dry_run: bool = False,
     save_trace: bool = True,
     trace_callback: Callable[[str], None] | None = None,
+    confirmation_handler: hitl.ConfirmationHandler | None = None,
+    require_confirmation: bool = False,
+    tracer_provider: TracerProvider | None = None,
+    memory: memory_store.CampaignMemoryStore | None = None,
 ) -> WorkflowRunResult:
     """Runs the post-session Lorekeeper recap & continuity workflow."""
     before_state = store.load()
@@ -1150,6 +1317,8 @@ async def run_session_recap_async(
                 xp_awarded_per_pc=xp_awarded_per_pc,
                 loot_awarded=loot_awarded,
                 in_world_date=in_world_date,
+                confirmation_handler=confirmation_handler,
+                require_confirmation=require_confirmation,
             )
             return await _run_workflow_async(
                 wf,
@@ -1160,6 +1329,7 @@ async def run_session_recap_async(
                 traces_dir=None,
                 trace_callback=trace_callback,
                 dry_run=True,
+                tracer_provider=tracer_provider,
             )
 
     store.create_snapshot(label=f"pre_recap_s{target_session}")
@@ -1171,6 +1341,9 @@ async def run_session_recap_async(
         xp_awarded_per_pc=xp_awarded_per_pc,
         loot_awarded=loot_awarded,
         in_world_date=in_world_date,
+        confirmation_handler=confirmation_handler,
+        require_confirmation=require_confirmation,
+        memory=memory,
     )
     return await _run_workflow_async(
         wf,
@@ -1181,6 +1354,8 @@ async def run_session_recap_async(
         traces_dir=store.traces_dir if save_trace else None,
         trace_callback=trace_callback,
         dry_run=False,
+        tracer_provider=tracer_provider,
+        memory=memory,
     )
 
 
@@ -1196,6 +1371,10 @@ def run_session_recap(
     dry_run: bool = False,
     save_trace: bool = True,
     trace_callback: Callable[[str], None] | None = None,
+    confirmation_handler: hitl.ConfirmationHandler | None = None,
+    require_confirmation: bool = False,
+    tracer_provider: TracerProvider | None = None,
+    memory: memory_store.CampaignMemoryStore | None = None,
 ) -> WorkflowRunResult:
     """Synchronous wrapper for the post-session recap & continuity workflow."""
     return asyncio.run(
@@ -1210,12 +1389,16 @@ def run_session_recap(
             dry_run=dry_run,
             save_trace=save_trace,
             trace_callback=trace_callback,
+            confirmation_handler=confirmation_handler,
+            require_confirmation=require_confirmation,
+            tracer_provider=tracer_provider,
+            memory=memory,
         )
     )
 
 
 class DmChatSession:
-    """Multi-turn interactive DM session backed by the ADK Coordinator agent."""
+    """Multi-turn interactive DM session with HITL, OTel, and background memory."""
 
     def __init__(
         self,
@@ -1223,17 +1406,32 @@ class DmChatSession:
         model: base_llm.BaseLlm | str | ModelConfig,
         *,
         trace_callback: Callable[[str], None] | None = None,
+        confirmation_handler: hitl.ConfirmationHandler | None = None,
+        require_confirmation: bool = False,
+        tracer_provider: TracerProvider | None = None,
+        memory: memory_store.CampaignMemoryStore | None = None,
     ):
         self.store = store
         self._trace_callback = trace_callback
-        coordinator = build_dm_coordinator_agent(store, model)
+        self._tracer_provider = tracer_provider
+        self._memory = memory or memory_store.build_memory_store(
+            store.campaign_dir
+        )
+        self._consolidator = memory_store.AsyncMemoryConsolidator(self._memory)
+        coordinator = build_dm_coordinator_agent(
+            store,
+            model,
+            confirmation_handler=confirmation_handler,
+            require_confirmation=require_confirmation,
+            memory=self._memory,
+        )
         self._runner = runners.InMemoryRunner(
             agent=coordinator, app_name=_APP_NAME
         )
         self._session_id: str | None = None
 
     async def send_async(self, user_message: str) -> str:
-        """Sends one turn to the DM coordinator and returns the final response."""
+        """Sends one turn to the DM coordinator and queues async memory refresh."""
         if self._session_id is None:
             session = await self._runner.session_service.create_session(
                 app_name=_APP_NAME,
@@ -1245,18 +1443,31 @@ class DmChatSession:
             workflow_name="dm_chat_turn",
             traces_dir=None,
             trace_callback=self._trace_callback,
+            tracer_provider=self._tracer_provider,
         )
         content = types.Content(
             role="user", parts=[types.Part(text=user_message.strip())]
         )
         final_text = ""
-        async for event in self._runner.run_async(
-            user_id=_DEFAULT_USER_ID,
-            session_id=self._session_id,
-            new_message=content,
+        with observability.traced_span(
+            "chat.turn",
+            attributes={"session.id": self._session_id},
+            tracer_provider=self._tracer_provider,
         ):
-            recorder.record_event(event)
-            text = _extract_event_text(event)
-            if text:
-                final_text = text
+            async for event in self._runner.run_async(
+                user_id=_DEFAULT_USER_ID,
+                session_id=self._session_id,
+                new_message=content,
+            ):
+                recorder.record_event(event)
+                text = _extract_event_text(event)
+                if text:
+                    final_text = text
+
+        if self.store.exists():
+            self._consolidator.schedule_consolidation(self.store.load())
         return final_text
+
+    async def close_async(self) -> None:
+        """Flushes pending background memory indexing tasks cleanly."""
+        await self._consolidator.close()

@@ -22,7 +22,7 @@ from google.adk.models import llm_response as llm_response_lib
 from google.genai import types
 from typing_extensions import override
 
-from automated_dungeon_master import campaign_models
+from automated_dungeon_master import campaign_models, secrets_manager
 
 logger = logging.getLogger(__name__)
 
@@ -503,8 +503,12 @@ class SyntheticDemoLlm(base_llm.BaseLlm):
         )
 
 
-def validate_backend_env(backend: ModelBackend) -> None:
-    """Validates required environment variables for live API backends.
+def validate_backend_env(
+    backend: ModelBackend,
+    *,
+    secret_provider: secrets_manager.SecretProvider | None = None,
+) -> None:
+    """Validates required credentials or Secret Manager config for live backends.
 
     Raises:
         RuntimeError: If required credentials/env vars for the chosen backend
@@ -513,11 +517,13 @@ def validate_backend_env(backend: ModelBackend) -> None:
     if backend == ModelBackend.DEMO:
         return
     if backend == ModelBackend.GEMINI_API:
+        resolved_key = secrets_manager.resolve_gemini_api_key(
+            secret_provider=secret_provider
+        )
+        # Export resolved Secret Manager key into process env so ADK's native
+        # google-genai client picks it up without logging or persisting it.
         if not os.environ.get("GOOGLE_API_KEY", "").strip():
-            raise RuntimeError(
-                "GOOGLE_API_KEY must be set when using --backend gemini_api. "
-                "Use --backend demo to run offline without credentials."
-            )
+            os.environ["GOOGLE_API_KEY"] = resolved_key
         return
     if backend == ModelBackend.VERTEX_AI:
         missing = [
@@ -537,6 +543,7 @@ def build_model(
     model_name: str = DEFAULT_GEMINI_MODEL,
     backend: ModelBackend = ModelBackend.DEMO,
     validate_env: bool = True,
+    secret_provider: secrets_manager.SecretProvider | None = None,
 ) -> base_llm.BaseLlm | str:
     """Constructs an ADK-compatible model handle for the selected backend.
 
@@ -544,7 +551,10 @@ def build_model(
         model_name: Public Gemini model ID (ignored when backend is DEMO unless
             used as the synthetic model label).
         backend: Serving backend ('demo', 'gemini_api', or 'vertex_ai').
-        validate_env: If True, checks required env vars for live API backends.
+        validate_env: If True, resolves/validates credentials via Secret Manager
+            or environment variables for live API backends.
+        secret_provider: Optional custom ``SecretProvider`` for Secret Manager
+            injection or testing.
 
     Returns:
         SyntheticDemoLlm for DEMO, or cleaned Gemini model ID string for native
@@ -559,5 +569,5 @@ def build_model(
         return SyntheticDemoLlm(model=cleaned)
 
     if validate_env:
-        validate_backend_env(backend)
+        validate_backend_env(backend, secret_provider=secret_provider)
     return cleaned
